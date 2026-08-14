@@ -17,6 +17,7 @@ import logging
 from dotenv import load_dotenv
 from llama_index.core import (
     VectorStoreIndex, SummaryIndex, TreeIndex, KeywordTableIndex,
+    SimpleKeywordTableIndex,
     Document, Settings, StorageContext, load_index_from_storage
 )
 from llama_index.core.vector_stores import MetadataFilters, ExactMatchFilter
@@ -29,6 +30,14 @@ load_dotenv()
 Settings.embed_model = OpenAIEmbedding(model='text-embedding-3-small')
 Settings.llm = OpenAI(model='gpt-4o-mini')
 
+
+def cosine_similarity(vec_a, vec_b):
+    """Cosine similarity between two embedding vectors."""
+    dot = sum(a * b for a, b in zip(vec_a, vec_b))
+    norm_a = sum(a * a for a in vec_a) ** 0.5
+    norm_b = sum(b * b for b in vec_b) ** 0.5
+    return dot / (norm_a * norm_b) if norm_a and norm_b else 0.0
+
 # Load data
 print("Loading data...")
 with open('../../data/synthetic_tickets.json', 'r', encoding='utf-8') as f:
@@ -36,7 +45,7 @@ with open('../../data/synthetic_tickets.json', 'r', encoding='utf-8') as f:
 
 documents = [
     Document(
-        text=f"Title: {t['title']}\nDescription: {t['description']}\nResolution: {t['resolution']}",
+        text=f"Ticket ID: {t['ticket_id']}\nTitle: {t['title']}\nDescription: {t['description']}\nResolution: {t['resolution']}",
         metadata={
             'ticket_id': t['ticket_id'],
             'category': t['category'],
@@ -67,7 +76,8 @@ query_engine = vector_index.as_query_engine(similarity_top_k=3)
 queries = [
     "How do I fix authentication issues after password reset?",  # Original
     "Database connection is timing out",  # Changed
-    "Email notifications not being delivered"
+    "Email notifications not being delivered",
+    "How do I make pizza in a wood-fired oven?"
 ]
 
 for query in queries:
@@ -176,25 +186,35 @@ def query_with_branch_info(tree_index, query, branch_factor):
     print(f"{'='*60}")
     print(f"→ This means the LLM will select the top {branch_factor} most relevant")
     print(f"  branches at each level of the tree to explore.")
-    
+
     tree_engine = tree_index.as_query_engine(
         child_branch_factor=branch_factor,
         verbose=True
     )
-    
+
     start = time.time()
     response = tree_engine.query(query)
     elapsed = time.time() - start
-    
+
     print(f"\n  Query time: {elapsed:.2f}s")
-    
+
+    # NOTE: TreeIndex's default retriever ("select_leaf") picks branches via
+    # LLM calls, not vector similarity, so node.score is always None here.
+    # We compute a cosine-similarity proxy score ourselves so the output is
+    # still informative.
+    query_embedding = Settings.embed_model.get_query_embedding(query)
+
     # Show source nodes that were retrieved
     print(f"\n  BRANCHES EXPLORED - Source nodes retrieved ({len(response.source_nodes)}):")
     for i, node in enumerate(response.source_nodes, 1):
         node_text = node.node.get_content()[:80].replace('\n', ' ')
         raw_id = getattr(node.node, 'node_id', 'N/A')
         node_id = str(raw_id)[:8] if raw_id != 'N/A' else 'N/A'
-        score = f"{node.score:.4f}" if node.score else "N/A"
+        if node.score is not None:
+            score = f"{node.score:.4f}"
+        else:
+            node_embedding = Settings.embed_model.get_text_embedding(node.node.get_content())
+            score = f"{cosine_similarity(query_embedding, node_embedding):.4f} (proxy)"
         print(f"    {i}. Node [{node_id}] score={score}")
         print(f"       Text: {node_text}...")
     
@@ -230,8 +250,14 @@ print("\n" + "=" * 80)
 print("EXERCISE 4: Test a Keyword-Specific Query")
 print("=" * 80)
 
-print("\nBuilding Keyword Index (this may take 1-2 minutes)...")
-keyword_index = KeywordTableIndex.from_documents(documents)
+print("\nBuilding Keyword Index...")
+# NOTE: KeywordTableIndex (LLM-based extraction) only pulls out keywords the
+# LLM judges "significant" - it routinely skips arbitrary IDs like "TICK-001",
+# so exact ticket-ID lookups return an Empty Response. SimpleKeywordTableIndex
+# uses deterministic regex tokenization instead (no LLM calls at index time),
+# so "TICK-001" reliably tokenizes to {'tick', '001'} both when indexing and
+# when querying, giving a real keyword match.
+keyword_index = SimpleKeywordTableIndex.from_documents(documents)
 keyword_engine = keyword_index.as_query_engine()
 print("✓ Keyword Index built")
 
